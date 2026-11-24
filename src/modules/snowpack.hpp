@@ -24,6 +24,9 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
 
 #include "logger.hpp"
 #include "triangulation.hpp"
@@ -115,9 +118,18 @@
  *      "GROOMING_WEEK_END": 17,
  *      "GROOMING_HOUR": 21,
  *      "GROOMING_DEPTH_START": 0.4,
- *      "GROOMING_DEPTH_IMPACT": 0.4
+ *      "GROOMING_DEPTH_IMPACT": 0.4,
+ *      "snow_profiles": false,
+ *      "snow_profile_codes": ["0502", "0512"],
+ *      "snow_profile_frequency": 1,
+ *      "snow_profile_path": "output"
  *    }
  * \endrst
+ *
+ * When ``snow_profiles`` is true, per-triangle, per-layer SNOWPACK profile
+ * data is written to NetCDF files named after the model time and MPI rank.
+ * ``snow_profile_codes`` selects which SNOWPACK PRO codes to write; when
+ * omitted, codes 0501 through 0523 are written.
  * @}
  */
 class Lehning_snowpack : public module_base
@@ -159,4 +171,18 @@ public:
     double sn_dt; // calculation step length
     double const_T_g; // constant ground temp, degC
 
+private:
+    // SNOWPACK PRO profile output
+    bool _write_profiles;
+    size_t _profile_frequency;
+    std::string _profile_path;
+    std::vector<int> _profile_codes;
+
+    mesh _profile_domain;
+    std::mutex _profile_mutex;
+    std::unique_ptr<netcdf> _profile_file;
+    size_t _profile_step;
+    size_t _profile_max_layers;
+
+    void write_profile(const mesh_elem& face);
 };

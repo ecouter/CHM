@@ -24,6 +24,213 @@
 #include "snowpack.hpp"
 REGISTER_MODULE_CPP(Lehning_snowpack);
 
+#include <boost/filesystem.hpp>
+#include <boost/mpi.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iomanip>
+#include <sstream>
+
+namespace
+{
+// Same cap used by the snowpack checkpoint serializer.
+const size_t MAX_PROFILE_LAYERS = 200;
+
+/**
+ * SNOWPACK PRO profile codes and the units of the values written to NetCDF.
+ * The layout mirrors AsciiIO::writeProfilePro() so the values are directly
+ * comparable to a native .pro file. layer_indexed codes have one value per
+ * element (501 is per node), value_indexed codes have a short fixed list.
+ */
+struct profile_field
+{
+    int code;
+    const char* name;
+    const char* units;
+    bool node_indexed;
+    bool value_indexed;
+    size_t value_count;
+};
+
+const std::vector<profile_field>& profile_fields()
+{
+    static const std::vector<profile_field> fields = {
+        {501, "height", "cm", true, false, 0},
+        {502, "element_density", "kg m-3", false, false, 0},
+        {503, "element_temperature", "degC", false, false, 0},
+        {504, "element_marker", "1", false, false, 0},
+        {505, "deposition_date", "Julian day", false, false, 0},
+        {506, "liquid_water_content", "%", false, false, 0},
+        {507, "liquid_preferential_flow_content", "%", false, false, 0},
+        {508, "dendricity", "1", false, false, 0},
+        {509, "sphericity", "1", false, false, 0},
+        {510, "coordination_number", "1", false, false, 0},
+        {511, "bond_size", "mm", false, false, 0},
+        {512, "grain_size", "mm", false, false, 0},
+        {513, "grain_type", "Swiss code", false, false, 0},
+        {514, "surface_hoar", "type, mm, kg m-3", false, true, 3},
+        {515, "ice_volume_fraction", "%", false, false, 0},
+        {516, "air_volume_fraction", "%", false, false, 0},
+        {517, "stress", "kPa", false, false, 0},
+        {518, "viscosity", "GPa s", false, false, 0},
+        {519, "soil_volume_fraction", "%", false, false, 0},
+        {520, "temperature_gradient", "K m-1", false, false, 0},
+        {521, "thermal_conductivity", "W m-1 K-1", false, false, 0},
+        {522, "absorbed_shortwave", "W m-2", false, false, 0},
+        {523, "viscous_deformation_rate", "1e-6 s-1", false, false, 0},
+        {530, "stability_summary", "see PRO format", false, true, 8},
+        {531, "deformation_rate_stability_index", "1", false, false, 0},
+        {532, "natural_stability_index", "1", false, false, 0},
+        {533, "skier_stability_index", "1", false, false, 0},
+        {534, "hand_hardness", "1", false, false, 0},
+        {535, "optical_equivalent_grain_size", "mm", false, false, 0},
+        {540, "bulk_salinity", "g kg-1", false, false, 0},
+        {541, "brine_salinity", "g kg-1", false, false, 0},
+        {560, "potential_lateral_flow", "kg m-3", false, false, 0},
+        {601, "snow_shear_strength", "kPa", false, false, 0},
+        {602, "grain_size_difference", "mm", false, false, 0},
+        {603, "hardness_difference", "1", false, false, 0},
+        {604, "structural_stability_index", "1", false, false, 0},
+        {605, "inverse_texture_index", "Mg m-4", false, false, 0},
+        {606, "critical_cut_length", "m", false, false, 0},
+        {621, "dsm", "1", false, false, 0},
+        {622, "Sigdsm", "1", false, false, 0},
+        {623, "S_dsm", "1", false, false, 0},
+    };
+    return fields;
+}
+
+const profile_field* find_profile_field(int code)
+{
+    for (const auto& f : profile_fields())
+    {
+        if (f.code == code)
+            return &f;
+    }
+    return nullptr;
+}
+
+std::vector<int> default_profile_codes()
+{
+    std::vector<int> codes;
+    for (int c = 501; c <= 523; ++c)
+        codes.push_back(c);
+    return codes;
+}
+
+std::string profile_var_name(int code)
+{
+    std::ostringstream ss;
+    ss << "snowpack:" << std::setw(4) << std::setfill('0') << code;
+    return ss.str();
+}
+
+/** One layer/node value for a PRO code, with the same scaling as a .pro file. */
+double profile_layer_value(int code, size_t idx, const SnowStation& X)
+{
+    const double nodata = mio::IOUtils::nodata;
+    const auto& E = X.Edata;
+    const auto& N = X.Ndata;
+
+    if (code == 501)
+    {
+        if (idx >= N.size() || X.SoilNode >= N.size())
+            return nodata;
+        double cos = X.cos_sl;
+        if (!std::isfinite(cos) || cos <= 0.0)
+            cos = 1.0;
+        return 100.0 * (N[idx].z + N[idx].u - N[X.SoilNode].z) / cos;
+    }
+
+    if (idx >= E.size())
+        return nodata;
+    const ElementData& e = E[idx];
+    switch (code)
+    {
+    case 502:
+        return e.Rho;
+    case 503:
+        return mio::IOUtils::K_TO_C(e.Te);
+    case 504:
+        return static_cast<double>(e.mk);
+    case 505:
+        return e.depositionDate.isUndef() ? nodata : e.depositionDate.getJulian();
+    case 506:
+        return 100.0 * e.theta[WATER];
+    case 507:
+        return 100.0 * e.theta[WATER_PREF];
+    case 508:
+        return e.dd;
+    case 509:
+        return e.sp;
+    case 510:
+        return e.N3;
+    case 511:
+        return 2.0 * e.rb;
+    case 512:
+        return 2.0 * e.rg;
+    case 513:
+        return static_cast<double>(e.type);
+    case 515:
+        return 100.0 * e.theta[ICE];
+    case 516:
+        return 100.0 * e.theta[AIR];
+    case 517:
+        return 1.e-3 * e.C;
+    case 518:
+        return 1.e-9 * e.k[SETTLEMENT];
+    case 519:
+        return 100.0 * e.theta[SOIL];
+    case 520:
+        return e.gradT;
+    case 521:
+        return e.k[TEMPERATURE];
+    case 522:
+        return e.sw_abs;
+    case 523:
+        return 1.e6 * e.Eps_vDot;
+    case 531:
+        return e.S_dr;
+    case 532:
+        return (idx + 1 < N.size()) ? N[idx + 1].S_n : nodata;
+    case 533:
+        return (idx + 1 < N.size()) ? N[idx + 1].S_s : nodata;
+    case 534:
+        return -e.hard;
+    case 535:
+        return e.ogs;
+    case 540:
+        return e.salinity;
+    case 541:
+        return (e.theta[WATER] == 0.0) ? nodata : e.salinity / e.theta[WATER];
+    case 560:
+        return e.SlopeParFlux * Constants::density_water;
+    case 601:
+        return e.s_strength;
+    case 602:
+        return (idx + 1 < E.size()) ? 2.0 * std::fabs(e.rg - E[idx + 1].rg) : 0.0;
+    case 603:
+        return (idx + 1 < E.size()) ? std::fabs(e.hard - E[idx + 1].hard) : 0.0;
+    case 604:
+        return (idx + 1 < N.size()) ? N[idx + 1].ssi : nodata;
+    case 605:
+        return (e.dd < 0.005 && e.rg > 0.0) ? -e.Rho / (2.0 * e.rg / 1000.0) : 0.0;
+    case 606:
+        return e.crit_cut_length;
+    case 621:
+        return e.dsm;
+    case 622:
+        return (idx + 1 < N.size()) ? N[idx + 1].Sigdsm : nodata;
+    case 623:
+        return (idx + 1 < N.size()) ? N[idx + 1].S_dsm : nodata;
+    default:
+        return nodata;
+    }
+}
+} // namespace
+
 Lehning_snowpack::Lehning_snowpack(config_file cfg)
         : module_base("Lehning_snowpack", parallel::data, cfg)
 {
@@ -84,11 +291,61 @@ Lehning_snowpack::Lehning_snowpack(config_file cfg)
     provides("Tsnow");
     provides("snow_density");
 
+    _write_profiles = cfg.get("snow_profiles", false);
+    _profile_frequency = cfg.get<size_t>("snow_profile_frequency", 1);
+    _profile_path = cfg.get<std::string>("snow_profile_path", "output");
+    _profile_step = SIZE_MAX;
+    _profile_max_layers = 0;
+
+    if (_write_profiles)
+    {
+        auto requested = cfg.get_child_optional("snow_profile_codes");
+        if (requested)
+        {
+            for (const auto& kv : *requested)
+            {
+                std::string s = kv.second.data();
+                auto first = s.find_first_not_of("0");
+                if (first == std::string::npos)
+                {
+                    SPDLOG_WARN("[snowpack] Ignoring invalid PRO code '{}'", s);
+                    continue;
+                }
+                int code = 0;
+                try
+                {
+                    code = std::stoi(s.substr(first));
+                }
+                catch (const std::exception&)
+                {
+                    SPDLOG_WARN("[snowpack] Ignoring invalid PRO code '{}'", s);
+                    continue;
+                }
+                if (code == 500 || find_profile_field(code))
+                {
+                    _profile_codes.push_back(code);
+                }
+                else
+                {
+                    SPDLOG_WARN("[snowpack] Unknown SNOWPACK PRO code '{}'", s);
+                }
+            }
+        }
+        if (_profile_codes.empty())
+        {
+            _profile_codes = default_profile_codes();
+        }
+        std::sort(_profile_codes.begin(), _profile_codes.end());
+        _profile_codes.erase(std::unique(_profile_codes.begin(), _profile_codes.end()), _profile_codes.end());
+    }
 }
 
 Lehning_snowpack::~Lehning_snowpack()
 {
-
+    if (_profile_file)
+    {
+        _profile_file->get_ncfile().close();
+    }
 }
 
 void Lehning_snowpack::run(mesh_elem &face)
@@ -96,6 +353,8 @@ void Lehning_snowpack::run(mesh_elem &face)
     if(is_water(face))
     {
         set_all_nan_on_skip(face);
+        if (_write_profiles)
+            write_profile(face);
         return;
     }
     auto& data = face->get_module_data<Lehning_snowpack::data>(ID);
@@ -333,11 +592,17 @@ void Lehning_snowpack::run(mesh_elem &face)
     (*face)["MS_WATER"_s]=surface_fluxes.mass[SurfaceFluxes::MS_WATER];
     (*face)["MS_TOTALMASS"_s]=surface_fluxes.mass[SurfaceFluxes::MS_TOTALMASS];
     (*face)["MS_SOIL_RUNOFF"_s]=surface_fluxes.mass[SurfaceFluxes::MS_SOIL_RUNOFF];
+
+    if (_write_profiles)
+        write_profile(face);
 }
 
 void Lehning_snowpack::init(mesh& domain)
 {
     const_T_g = cfg.get("const_T_g",-4.0);
+
+    if (_write_profiles)
+        _profile_domain = domain;
 
     for(size_t i=0;i<domain->size_local_faces();i++)
     {
@@ -510,6 +775,194 @@ void Lehning_snowpack::init(mesh& domain)
         d.Lehning_sum_subl = 0;
 
 
+    }
+}
+
+/**
+ * Write one face's snowpack profile snapshot to a rank-local NetCDF file.
+ *
+ * The file is created lazily at the first face of a cadence step so the layer
+ * dimension can be sized from the actual layer counts on this rank. Time is
+ * recorded with the same attributes and file name convention as checkpointing:
+ * a POSIX string, epoch seconds and the timestep counter.
+ */
+void Lehning_snowpack::write_profile(const mesh_elem& face)
+{
+    if (_profile_frequency == 0)
+        return;
+    const size_t step = global_param->timestep_counter;
+    if (step % _profile_frequency != 0)
+        return;
+
+    // run() is called from an OpenMP parallel for; the netCDF C++ API is serial.
+    std::lock_guard<std::mutex> lock(_profile_mutex);
+
+    if (!_profile_file || _profile_step != step)
+    {
+        _profile_step = step;
+        _profile_file.reset();
+
+        const size_t nFaces = _profile_domain->size_local_faces();
+        size_t maxLayers = 1;
+        for (size_t i = 0; i < nFaces; ++i)
+        {
+            auto f = _profile_domain->face(i);
+            auto& d = f->get_module_data<Lehning_snowpack::data>(ID);
+            if (!d.Xdata)
+                continue;
+            maxLayers = std::max(maxLayers, d.Xdata->getNumberOfElements());
+            maxLayers = std::max(maxLayers, d.Xdata->getNumberOfNodes());
+        }
+        if (maxLayers > MAX_PROFILE_LAYERS)
+        {
+            SPDLOG_WARN("[snowpack] Truncating profile output to {} layers (found {})", MAX_PROFILE_LAYERS, maxLayers);
+        }
+        maxLayers = std::min(maxLayers, MAX_PROFILE_LAYERS);
+        _profile_max_layers = maxLayers;
+
+        boost::filesystem::create_directories(_profile_path);
+
+        int rank = 0;
+#ifdef USE_MPI
+        boost::mpi::communicator world;
+        rank = world.rank();
+#endif
+        auto timestamp = global_param->posix_time();
+        auto timestr = boost::posix_time::to_iso_string(timestamp);
+        auto fname = boost::filesystem::path(_profile_path) /
+                     ("snowpack_profiles_" + timestr + "_" + std::to_string(rank) + ".nc");
+
+        _profile_file = std::make_unique<netcdf>();
+        _profile_file->create(fname.string());
+        auto& nc = _profile_file->get_ncfile();
+
+        // Checkpoint-style timestamp attributes (no separate time coordinate).
+        nc.putAtt("profile_time", boost::posix_time::to_simple_string(timestamp));
+        nc.putAtt("profile_time_sec", netCDF::ncUint64,
+                  static_cast<unsigned long long>(global_param->posix_time_int()));
+        nc.putAtt("timestep_counter", netCDF::ncUint64, static_cast<unsigned long long>(step));
+
+        auto triDim = nc.addDim("snowpack_tri_id", nFaces);
+        auto layerDim = nc.addDim("snowpack_layer", maxLayers);
+        auto valueDim = nc.addDim("snowpack_profile_value", 8);
+
+        auto add_tri_var = [&](const std::string& name)
+        {
+            auto v = nc.addVar(name, netCDF::ncDouble, std::vector<netCDF::NcDim>{triDim});
+            v.putAtt("_FillValue", netCDF::ncDouble, mio::IOUtils::nodata);
+        };
+        add_tri_var("snowpack:nElems");
+        add_tri_var("snowpack:nNodes");
+        add_tri_var("global_id");
+
+        std::vector<double> ids(nFaces);
+        for (size_t i = 0; i < nFaces; ++i)
+        {
+            ids[i] = static_cast<double>(_profile_domain->face(i)->cell_global_id);
+        }
+        nc.getVar("global_id").putVar(ids.data());
+
+        for (int code : _profile_codes)
+        {
+            if (code == 500)
+                continue; // time is in the file attributes
+            const profile_field* f = find_profile_field(code);
+            if (!f)
+                continue;
+
+            std::vector<netCDF::NcDim> dims = f->value_indexed ? std::vector<netCDF::NcDim>{triDim, valueDim}
+                                                               : std::vector<netCDF::NcDim>{triDim, layerDim};
+            auto v = nc.addVar(profile_var_name(code), netCDF::ncDouble, dims);
+            v.putAtt("pro_code", std::to_string(code));
+            v.putAtt("long_name", f->name);
+            v.putAtt("units", f->units);
+            v.putAtt("_FillValue", netCDF::ncDouble, mio::IOUtils::nodata);
+            try
+            {
+                v.setCompression(true, 5, true);
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+
+    auto& nc = _profile_file->get_ncfile();
+    auto& d = face->get_module_data<Lehning_snowpack::data>(ID);
+    if (!d.Xdata)
+        return;
+    const SnowStation& X = *(d.Xdata);
+    const size_t local = face->cell_local_id;
+    const double nodata = mio::IOUtils::nodata;
+
+    std::vector<size_t> start1{local}, count1{1};
+    double nElems = static_cast<double>(X.getNumberOfElements());
+    double nNodes = static_cast<double>(X.getNumberOfNodes());
+    nc.getVar("snowpack:nElems").putVar(start1, count1, &nElems);
+    nc.getVar("snowpack:nNodes").putVar(start1, count1, &nNodes);
+
+    std::vector<size_t> start{local, 0};
+    for (int code : _profile_codes)
+    {
+        if (code == 500)
+            continue;
+        const profile_field* f = find_profile_field(code);
+        if (!f)
+            continue;
+
+        std::vector<size_t> count =
+            f->value_indexed ? std::vector<size_t>{1, f->value_count} : std::vector<size_t>{1, _profile_max_layers};
+        std::vector<double> buf(count[1], nodata);
+
+        if (code == 514)
+        {
+            if (!X.Ndata.empty())
+            {
+                double density = cfg.get<double>("sno.hoar_density_surf", 100.0);
+                double min_size = cfg.get<double>("sno.hoar_min_size_surf", 0.005);
+                double size = density > 0.0 ? X.Ndata.back().hoar / density : 0.0;
+                if (size >= min_size)
+                {
+                    buf[0] = 660.0;
+                    buf[1] = 1000.0 * size;
+                    buf[2] = density;
+                }
+            }
+        }
+        else if (code == 530)
+        {
+            double cos = X.cos_sl;
+            if (!std::isfinite(cos) || cos <= 0.0)
+                cos = 1.0;
+            buf[0] = static_cast<double>(X.S_class1);
+            buf[1] = static_cast<double>(X.S_class2);
+            buf[2] = 100.0 * X.z_S_d / cos;
+            buf[3] = X.S_d;
+            buf[4] = 100.0 * X.z_S_n / cos;
+            buf[5] = X.S_n;
+            buf[6] = 100.0 * X.z_S_s / cos;
+            buf[7] = X.S_s;
+        }
+        else if (code == 513)
+        {
+            size_t nE = X.getNumberOfElements();
+            for (size_t e = 0; e < nE && e < buf.size(); ++e)
+            {
+                buf[e] = static_cast<double>(X.Edata[e].type);
+            }
+            if (nE < buf.size())
+                buf[nE] = 0.0; // surface hoar flag appended by .pro
+        }
+        else
+        {
+            size_t n = f->node_indexed ? X.getNumberOfNodes() : X.getNumberOfElements();
+            for (size_t i = 0; i < n && i < buf.size(); ++i)
+            {
+                buf[i] = profile_layer_value(code, i, X);
+            }
+        }
+
+        nc.getVar(profile_var_name(code)).putVar(start, count, buf.data());
     }
 }
 
