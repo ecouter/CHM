@@ -57,7 +57,7 @@ struct profile_field
 const std::vector<profile_field>& profile_fields()
 {
     static const std::vector<profile_field> fields = {
-        {501, "height", "cm", true, false, 0},
+        {501, "height", "mm", true, false, 0},
         {502, "element_density", "kg m-3", false, false, 0},
         {503, "element_temperature", "degC", false, false, 0},
         {504, "element_marker", "1", false, false, 0},
