@@ -109,7 +109,8 @@
  *         "SoilAlbedo": 0.09,
  *         "BareSoil_z0": 0.2,
  *         "WindScalingFactor": 1,
- *         "TimeCountDeltaHS": 0.0
+ *         "TimeCountDeltaHS": 0.0,
+ *         "MaxLayers": 200
  *      },
  *      "GROOMING_WEEK_START": 40,
  *      "GROOMING_WEEK_END": 17,

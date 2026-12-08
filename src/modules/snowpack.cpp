@@ -513,14 +513,14 @@ void Lehning_snowpack::init(mesh& domain)
     }
 }
 
-// Maximum number of snow layers to support in checkpoint
-// Based on SmetIO.cc writesnowcover/readsnowcover variables
-static const size_t MAX_LAYERS = 200;
-
 void Lehning_snowpack::checkpoint(mesh& domain, netcdf& chkpt)
 {
     auto& nc = chkpt.get_ncfile();
     size_t nFaces = domain->size_local_faces();
+
+    // Maximum number of snow layers to support in checkpoint
+    // Based on SmetIO.cc writesnowcover/readsnowcover variables
+    size_t maxLayersCfg = static_cast<size_t>(std::max(1, cfg.get<int>("sno.MaxLayers", 200)));
 
     // First pass: find the actual maximum number of layers across all triangles
     size_t maxLayers = 0;
@@ -536,7 +536,7 @@ void Lehning_snowpack::checkpoint(mesh& domain, netcdf& chkpt)
         maxLayers = std::max(maxLayers, nNodes);
     }
     
-    maxLayers = std::max(size_t(1), std::min(maxLayers, MAX_LAYERS));
+    maxLayers = std::max(size_t(1), std::min(maxLayers, maxLayersCfg));
 
     // Create dimensions
     netCDF::NcDim triDim;
@@ -619,7 +619,7 @@ void Lehning_snowpack::checkpoint(mesh& domain, netcdf& chkpt)
     
     double fillValue = mio::IOUtils::nodata;
     
-    // Allocate buffers using the actual maxLayers, not MAX_LAYERS
+    // Allocate buffers using the actual maxLayers, not maxLayersCfg
     std::vector<double> buf_nElems(nFaces);
     std::vector<double> buf_nNodes(nFaces);
     std::vector<double> buf_Albedo(nFaces);
