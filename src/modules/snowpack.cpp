@@ -520,7 +520,8 @@ void Lehning_snowpack::checkpoint(mesh& domain, netcdf& chkpt)
 
     // Maximum number of snow layers to support in checkpoint
     // Based on SmetIO.cc writesnowcover/readsnowcover variables
-    size_t maxLayersCfg = static_cast<size_t>(std::max(1, cfg.get<int>("sno.MaxLayers", 200)));
+    // A value of -1 disables the limit.
+    int maxLayersCfg = cfg.get<int>("sno.MaxLayers", 200);
 
     // First pass: find the actual maximum number of layers across all triangles
     size_t maxLayers = 0;
@@ -536,7 +537,12 @@ void Lehning_snowpack::checkpoint(mesh& domain, netcdf& chkpt)
         maxLayers = std::max(maxLayers, nNodes);
     }
     
-    maxLayers = std::max(size_t(1), std::min(maxLayers, maxLayersCfg));
+    if (maxLayersCfg != -1)
+    {
+        size_t maxLayersCap = static_cast<size_t>(std::max(1, maxLayersCfg));
+        maxLayers = std::min(maxLayers, maxLayersCap);
+    }
+    maxLayers = std::max(size_t(1), maxLayers);
 
     // Create dimensions
     netCDF::NcDim triDim;

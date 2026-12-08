@@ -119,6 +119,8 @@
  *      "GROOMING_DEPTH_IMPACT": 0.4
  *    }
  * \endrst
+ *
+ * \note ``sno.MaxLayers`` caps how many snow layers are written to checkpoint; a value of ``-1`` disables the limit.
  * @}
  */
 class Lehning_snowpack : public module_base
