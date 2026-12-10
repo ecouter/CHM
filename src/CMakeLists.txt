@@ -62,6 +62,7 @@ set(MODULE_SRCS
         modules/PBSM3D.cpp
 		modules/snobal.cpp
 		modules/fsm.cpp
+		modules/crocus.cpp
 
 		modules/testing/mpi_example.cpp
 
@@ -77,6 +78,7 @@ set(CHM_SRCS
 		metdata.cpp
 
 		physics/Atmosphere.cpp
+		physics/PhysFunc.cpp
 
 		mesh/triangulation.cpp
         mesh/ugrid_writer.cpp
@@ -334,7 +336,11 @@ endif()
 ### Targets for the preprocessing tools
 add_executable(
 		partition
-		preprocessing/partition/main.cpp # this needs to be here so we can reuse CHM_SRCS in the gtest build. but since it links it's own main, we cannot have this one.
+		preprocessing/partition/main.cpp
+		preprocessing/partition/convert_mesh.cpp
+		preprocessing/partition/partition_mesh.cpp
+		preprocessing/partition/partition_output.cpp
+		preprocessing/partition/partition_vtu.cpp
 		${CHM_SRCS}
 )
 target_compile_features(partition PRIVATE cxx_std_20)
@@ -411,6 +417,14 @@ endif()
 if (BUILD_TESTS)
 	message(STATUS "Tests enabled. Run with make check")
 
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND AND MPI_FOUND AND USE_MPI)
+        add_test(NAME partition_hdf5
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/functional_tests/mesh_versioning/test_partition.py
+                         $<TARGET_FILE:partition> --mpiexec ${MPIEXEC_EXECUTABLE})
+        set_tests_properties(partition_hdf5 PROPERTIES SKIP_RETURN_CODE 77 PROCESSORS 3)
+    endif()
+
 	set(TEST_SRCS
 			tests/test_station.cpp
 			tests/test_interpolation.cpp
@@ -423,6 +437,8 @@ if (BUILD_TESTS)
 			tests/test_regexptokenizer.cpp
 			#    test_daily.cpp
             tests/test_triangulation.cpp
+            tests/test_crocus.cpp
+            tests/test_crocus_logging.cpp
 			tests/main.cpp
     )
 
@@ -460,6 +476,8 @@ if (BUILD_TESTS)
 			PROPERTIES
 			RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
 			)
+
+	add_test(NAME crocus_checkpoint COMMAND runUnitTests --gtest_filter=Crocus.*)
 
 	# Explicitly disable OpenMP on unit tests if requested and supported.
 	if(NOT USE_OMP AND CHM_HAS_FNO_OPENMP)

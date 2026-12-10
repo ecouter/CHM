@@ -31,6 +31,9 @@ snow_slide::snow_slide(config_file cfg)
     depends("swe",SpatialType::neighbor);
 
     use_vertical_snow = cfg.get("use_vertical_snow",true);
+    reserve_drift_erosion = cfg.get("reserve_drift_erosion", false);
+    if (reserve_drift_erosion)
+        depends("drift_mass");
 
     provides("delta_avalanche_mass");
     provides("delta_avalanche_snowdepth");
@@ -119,6 +122,20 @@ void snow_slide::run(mesh& domain)
                     data.snowdepthavg_vert_copy = (*face)["snowdepthavg_vert"_s]; // Vertical snow depth
                     data.swe_copy = (*face)["swe"_s] / 1000.0;                    // mm to m
                     data.slope = face->slope();                                   // slope in rad
+
+                    // Reserve wind erosion on the donor before SnowSlide distributes mass.
+                    if (reserve_drift_erosion && data.swe_copy > 0.)
+                    {
+                        const double drift = (*face)["drift_mass"_s];
+                        if (!is_nan(drift) && drift < 0.)
+                        {
+                            const double remaining = std::max(0., data.swe_copy + drift/1000.);
+                            const double fraction = remaining/data.swe_copy;
+                            data.snowdepthavg_copy *= fraction;
+                            data.snowdepthavg_vert_copy *= fraction;
+                            data.swe_copy = remaining;
+                        }
+                    }
 
                     // Initalize snow transport to zero
                     data.delta_avalanche_snowdepth = 0.0;
@@ -295,7 +312,7 @@ void snow_slide::run(mesh& domain)
                             n_data.snowdepthavg_copy += delta_sd_avg; // (m)
                             n_data.swe_copy += delta_swe;            // (m)
                             // Update vertical snow depth
-                            n_data.snowdepthavg_vert_copy = n_data.snowdepthavg_copy / std::max(0.001, cos(face->slope()));
+                            n_data.snowdepthavg_vert_copy = n_data.snowdepthavg_copy / std::max(0.001, cos(n->slope()));
 
                             // Update mass transport to neighbor
                             // Fraction of snowdepth (m) *center triangle area (m^2) = volune of snow depth (m^3)
@@ -319,12 +336,29 @@ void snow_slide::run(mesh& domain)
                 data.delta_avalanche_snowdepth -= del_depth * cen_area;
                 data.delta_avalanche_mass -= del_swe * cen_area;
 
-                // Check mass transport balances for current avalanche cell
-                if (std::abs(orig_mass - out_mass) > 0.0001)
+                const double abs_tol = 1e-4;
+                // 64 factor to cover off multiple operations contributing to error
+                const double rel_tol = 64.0 * std::numeric_limits<double>::epsilon();
+
+                const double scale = std::max(std::abs(orig_mass), std::abs(out_mass));
+                const double tol = std::max(abs_tol, rel_tol * scale);
+
+                if (std::abs(orig_mass - out_mass) > tol)
                 {
                     SPDLOG_ERROR("Moved mass total is {}", out_mass);
+                    SPDLOG_ERROR("orig_mass = {}", orig_mass);
                     SPDLOG_ERROR("diff = {}", orig_mass - out_mass);
-                    SPDLOG_ERROR("Mass balance of avalanche times step was not conserved");
+                    SPDLOG_ERROR("relative diff = {}", (orig_mass - out_mass) / scale);
+                    SPDLOG_ERROR("tol = {}", tol);
+
+                    SPDLOG_ERROR("cen_area = {}", cen_area);
+                    SPDLOG_ERROR("del_swe = {}", del_swe);
+                    SPDLOG_ERROR("snowdepthavg = {}", snowdepthavg);
+                    SPDLOG_ERROR("maxDepth = {}", maxDepth);
+                    SPDLOG_ERROR("weights = {}, {}, {}", w[0], w[1], w[2]);
+                    SPDLOG_ERROR("sum weights = {}", w[0] + w[1] + w[2]);
+
+                    SPDLOG_ERROR("Mass balance of avalanche time step was not conserved");
                     CHM_THROW_EXCEPTION(module_error, "Snowslide did not conserve mass");
                 }
             } // end if snowdepth > maxdepth
